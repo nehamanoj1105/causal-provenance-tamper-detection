@@ -248,6 +248,8 @@ class SpawnConsistencyRule(Rule):
 class ExecutionConsistencyRule(Rule):
 
     name = "ExecutionConsistencyRule"
+    # A2 (unique events): disable for captures with coarse timestamps
+    check_duplicates = True
 
     def check(
         self,
@@ -325,7 +327,7 @@ class ExecutionConsistencyRule(Rule):
                 edge.timestamp,
             )
 
-            if sig in seen:
+            if self.check_duplicates and sig in seen:
                 result.violations.append(
                     RuleViolation(
                         rule=self.name,
@@ -343,6 +345,8 @@ class ExecutionConsistencyRule(Rule):
 class ReadWriteConsistencyRule(Rule):
 
     name = "ReadWriteConsistencyRule"
+    # A2 (unique events): disable for captures with coarse timestamps
+    check_duplicates = True
 
     def check(
         self,
@@ -411,7 +415,7 @@ class ReadWriteConsistencyRule(Rule):
                 edge.timestamp,
             )
 
-            if sig in seen:
+            if self.check_duplicates and sig in seen:
                 result.violations.append(
                     RuleViolation(
                         rule=self.name,
@@ -712,6 +716,10 @@ class UnspawnedProcessRule(Rule):
 
     name = "UnspawnedProcessRule"
 
+    def __init__(self, roots=None):
+        # default keeps the original hard-coded roots (verified results unchanged)
+        self.roots = set(roots) if roots is not None else {"init", "proc_0", "1"}
+
     def check(self, graph: ProvenanceGraph) -> RuleResult:
         import re
 
@@ -728,7 +736,7 @@ class UnspawnedProcessRule(Rule):
                 spawned_processes.add(edge.target_id)
 
         # Root processes that don't require spawn edges
-        root_processes = {"init", "proc_0", "1"}
+        root_processes = self.roots
 
         for node_id, node in graph.nodes.items():
             node_type = (
@@ -940,6 +948,219 @@ class SequenceMonotonicityRule(Rule):
 
 
 # ---------------------------------------------------------------------
+# Hardening rules (journal extension; NOT part of default_rule_engine,
+# so every previously verified number is unchanged).
+#
+# Together with the default rules these make the accepted set W_H equal
+# to the capture model M of docs/journal_extension (Theorem 4): the
+# hardened engine is the maximal sound detector for M.
+# ---------------------------------------------------------------------
+
+ROOT_PROCESSES = frozenset({"init", "proc_0", "1"})
+
+
+def _etype(edge) -> str:
+    return (
+        edge.edge_type.value
+        if hasattr(edge.edge_type, "value")
+        else str(edge.edge_type)
+    ).lower()
+
+
+def _ntype(node) -> str:
+    return (
+        node.node_type.value
+        if hasattr(node.node_type, "value")
+        else str(node.node_type)
+    ).lower()
+
+
+class UniqueParentRule(Rule):
+    """
+    Axiom A7 (upper half): a process is created exactly once, so it has at
+    most one incoming SPAWN edge, and boot/root processes have none.
+    """
+
+    name = "UniqueParentRule"
+
+    def __init__(self, roots: frozenset[str] = ROOT_PROCESSES):
+        self.roots = roots
+
+    def check(self, graph: ProvenanceGraph) -> RuleResult:
+        result = RuleResult(rule=self.name)
+        seen: set[str] = set()
+        for edge in graph.edges:
+            if _etype(edge) != "spawn":
+                continue
+            child = edge.target_id
+            if child in self.roots:
+                result.violations.append(RuleViolation(
+                    rule=self.name, severity="HIGH",
+                    message=f"Root process '{child}' has a SPAWN parent",
+                    edge_id=edge.edge_id, node_id=child,
+                ))
+            elif child in seen:
+                result.violations.append(RuleViolation(
+                    rule=self.name, severity="HIGH",
+                    message=f"Process '{child}' spawned more than once",
+                    edge_id=edge.edge_id, node_id=child,
+                ))
+            seen.add(child)
+        return result
+
+
+class ParentCoverageRule(Rule):
+    """
+    Axiom A7 (lower half): every non-root process has a recorded creation.
+
+    Unlike UnspawnedProcessRule this does not reconstruct a fictitious edge
+    id from the node's naming scheme; it flags the node only, so it is
+    applicable to real (UUID-named) captures.
+    """
+
+    name = "ParentCoverageRule"
+
+    def __init__(self, roots: frozenset[str] = ROOT_PROCESSES):
+        self.roots = roots
+
+    def check(self, graph: ProvenanceGraph) -> RuleResult:
+        result = RuleResult(rule=self.name)
+        spawned = {e.target_id for e in graph.edges if _etype(e) == "spawn"}
+        for node_id, node in graph.nodes.items():
+            if (
+                _ntype(node) == "process"
+                and node_id not in spawned
+                and node_id not in self.roots
+            ):
+                result.violations.append(RuleViolation(
+                    rule=self.name, severity="HIGH",
+                    message=f"Process '{node_id}' has no recorded creation",
+                    node_id=node_id,
+                ))
+        return result
+
+
+class GlobalSequenceMonotonicityRule(Rule):
+    """
+    Axiom A10: within a sequence stream (edge-id prefix) the capture system
+    assigns indices in timestamp order, across ALL sources. The default
+    SequenceMonotonicityRule only checks per-(source, prefix) order.
+    """
+
+    name = "GlobalSequenceMonotonicityRule"
+
+    def __init__(self, tolerance: float = 0.0):
+        # epsilon-relaxed A10: inversions up to `tolerance` seconds are a
+        # property of the capture clock (e.g. CADETS' 10 ms tick), not tampering
+        self.tolerance = tolerance
+
+    def check(self, graph: ProvenanceGraph) -> RuleResult:
+        import re
+
+        result = RuleResult(rule=self.name)
+        streams: dict[str, list[tuple[int, float, str]]] = {}
+        for edge in graph.edges:
+            m = re.match(r"^(.*_)(\d+)$", edge.edge_id)
+            if m:
+                streams.setdefault(m.group(1), []).append(
+                    (int(m.group(2)), edge.timestamp, edge.edge_id)
+                )
+        for pfx, evs in streams.items():
+            evs.sort(key=lambda x: x[0])
+            for (k1, t1, e1), (k2, t2, e2) in zip(evs, evs[1:]):
+                if t1 > t2 + self.tolerance:
+                    for eid in (e1, e2):
+                        result.violations.append(RuleViolation(
+                            rule=self.name, severity="HIGH",
+                            message=(
+                                f"Stream '{pfx}' index {k1}->{k2} goes back "
+                                f"in time ({t1:.3f} > {t2:.3f})"
+                            ),
+                            edge_id=eid,
+                        ))
+        return result
+
+
+class SequenceAnchorRule(Rule):
+    """
+    Optional external anchor: the (min, max) index of each sequence stream
+    is committed outside the attacker's reach (e.g. periodically shipped to
+    a WORM sink -- 16 bytes per stream per checkpoint). Any renumbering
+    that changes a stream's extent is detected.
+    """
+
+    name = "SequenceAnchorRule"
+
+    def __init__(self, anchors: dict[str, tuple[int, int]]):
+        self.anchors = dict(anchors)
+
+    def check(self, graph: ProvenanceGraph) -> RuleResult:
+        import re
+
+        result = RuleResult(rule=self.name)
+        extent: dict[str, list[int]] = {}
+        for edge in graph.edges:
+            m = re.match(r"^(.*_)(\d+)$", edge.edge_id)
+            if m:
+                extent.setdefault(m.group(1), []).append(int(m.group(2)))
+        for pfx, anc in self.anchors.items():
+            idx = extent.get(pfx, [])
+            # anchors are (min, max) or, for lossy streams, (min, max, count)
+            got = (min(idx), max(idx), len(idx))[: len(anc)] if idx else None
+            if got != tuple(anc):
+                result.violations.append(RuleViolation(
+                    rule=self.name, severity="HIGH",
+                    message=f"Stream '{pfx}' extent {got} != anchored {tuple(anc)}",
+                ))
+        return result
+
+
+class LifetimeRule(Rule):
+    """
+    Axiom A11 (real captures only): a process acts only while alive,
+    st(p) <= ts(e) <= exit(p). The exit time comes from the entity record
+    (`attributes["exit_ts"]`, recorded by the collector from the kernel's
+    exit notification). Vacuous on graphs without exit information.
+    """
+
+    name = "LifetimeRule"
+
+    def __init__(self, tolerance: float = 1e-6):
+        self.tol = tolerance
+
+    def check(self, graph: ProvenanceGraph) -> RuleResult:
+        result = RuleResult(rule=self.name)
+        for edge in graph.edges:
+            node = graph.nodes.get(edge.source_id)
+            if node is None:
+                continue
+            ex = node.attributes.get("exit_ts")
+            if ex is not None and edge.timestamp > ex + self.tol:
+                result.violations.append(RuleViolation(
+                    rule=self.name, severity="HIGH",
+                    message=f"'{edge.source_id}' acts at {edge.timestamp:.6f} after exiting at {ex:.6f}",
+                    edge_id=edge.edge_id, node_id=edge.source_id,
+                ))
+        return result
+
+
+def sequence_anchors(graph: ProvenanceGraph, with_count: bool = False) -> dict[str, tuple]:
+    """Computes the (min, max) index anchor of every stream of a graph, or
+    (min, max, count) when `with_count` (needed for lossy streams, where
+    contiguity A8 does not hold)."""
+    import re
+
+    extent: dict[str, list[int]] = {}
+    for edge in graph.edges:
+        m = re.match(r"^(.*_)(\d+)$", edge.edge_id)
+        if m:
+            extent.setdefault(m.group(1), []).append(int(m.group(2)))
+    if with_count:
+        return {p: (min(v), max(v), len(v)) for p, v in extent.items()}
+    return {p: (min(v), max(v)) for p, v in extent.items()}
+
+
+# ---------------------------------------------------------------------
 # Rule Engine
 # ---------------------------------------------------------------------
 
@@ -962,7 +1183,9 @@ class RuleEngine:
         ]
 
 
-def default_rule_engine():
+def default_rule_engine(roots=None):
+    """`roots`: processes alive at capture/window start (default: the
+    original synthetic roots, so every verified number is unchanged)."""
 
     return RuleEngine(
         [
@@ -976,7 +1199,7 @@ def default_rule_engine():
             SelfLoopRule(),
             MissingNodeRule(),
             TimestampRule(),
-            UnspawnedProcessRule(),
+            UnspawnedProcessRule(roots),
             SequenceGapRule(),
             ParentChildTemporalRule(),
             ProcessActivityTemporalRule(),
@@ -984,3 +1207,76 @@ def default_rule_engine():
         ]
     )
 
+
+def hardened_rule_engine(anchors: dict[str, tuple[int, int]] | None = None,
+                         lifetime: bool = False, roots=None, order_tolerance: float = 0.0):
+    """
+    Default rules + the A7/A10 hardening rules (accepted set == capture
+    model M, Theorem 4). If `anchors` is given, SequenceAnchorRule is added;
+    `lifetime=True` adds LifetimeRule (axiom A11, real captures).
+    """
+    engine = default_rule_engine(roots)
+    r = frozenset(roots) if roots is not None else ROOT_PROCESSES
+    engine.rules.extend([
+        UniqueParentRule(r),
+        ParentCoverageRule(r),
+        GlobalSequenceMonotonicityRule(order_tolerance),
+    ])
+    if lifetime:
+        engine.rules.append(LifetimeRule())
+    if anchors is not None:
+        engine.rules.append(SequenceAnchorRule(anchors))
+    return engine
+
+
+SEVERITY_WEIGHT = {"HIGH": 3.0, "MEDIUM": 2.0, "LOW": 1.0}
+
+
+def edge_scores(engine: RuleEngine, graph: ProvenanceGraph) -> dict[str, float]:
+    """Continuous per-edge score: severity-weighted violation count."""
+    s: dict[str, float] = {}
+    for r in engine.run(graph):
+        for v in r.violations:
+            if v.edge_id is not None:
+                s[v.edge_id] = s.get(v.edge_id, 0.0) + SEVERITY_WEIGHT.get(v.severity, 1.0)
+    return s
+
+
+def graph_score(engine: RuleEngine, graph: ProvenanceGraph) -> float:
+    """Graph-level score: severity-weighted total violation count."""
+    return sum(SEVERITY_WEIGHT.get(v.severity, 1.0) for r in engine.run(graph) for v in r.violations)
+
+
+def graph_flagged(engine: RuleEngine, graph: ProvenanceGraph) -> bool:
+    """Graph-level tamper-evidence decision: True iff any rule fires."""
+    return any(not r.passed for r in engine.run(graph))
+
+
+
+def without_axioms(engine: RuleEngine, *, lossless: bool = True, unique_events: bool = True) -> RuleEngine:
+    """Capture profile: drop the rules whose axiom the capture does not
+    guarantee (A8 losslessness -> SequenceGapRule; A2 unique events ->
+    DuplicateEventRule and the per-type duplicate checks)."""
+    rules = []
+    for r in engine.rules:
+        if not lossless and isinstance(r, SequenceGapRule):
+            continue
+        if not unique_events and isinstance(r, DuplicateEventRule):
+            continue
+        if not unique_events and hasattr(r, "check_duplicates"):
+            r.check_duplicates = False
+        rules.append(r)
+    engine.rules = rules
+    return engine
+
+
+def alert_keys(engine: RuleEngine, graph: ProvenanceGraph) -> set[tuple]:
+    """Identity of every alert (rule, edge, node)."""
+    return {(r.rule, v.edge_id, v.node_id) for r in engine.run(graph) for v in r.violations}
+
+
+def new_alerts(engine: RuleEngine, baseline: set[tuple], graph: ProvenanceGraph) -> bool:
+    """Differential decision for captures with known capture faults: tampered
+    iff the graph raises an alert not already present on the verified
+    baseline (e.g. the previous checkpoint of the same log)."""
+    return bool(alert_keys(engine, graph) - baseline)
